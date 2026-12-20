@@ -39,6 +39,20 @@ blueprint:
       selector:
         duration: {}
 
+    manual_override:
+      name: Manual Override
+      description: >
+        When enabled, any light/switch that was last turned on at its physical
+        switch is left on instead of being turned off after the timeout.
+        Changes made from the dashboard, app, voice assistant, scripts or
+        other automations do not trigger the override. Lights turned on by this
+        automation still turn off as normal. The override clears on its own
+        once the light is switched off, so the next sensor trigger goes back
+        to automatic control.
+      default: true
+      selector:
+        boolean: {}
+
     turn_on_action:
       name: Extra Actions on Turn On (optional)
       description: >
@@ -59,6 +73,7 @@ blueprint:
 variables:
   sensor_list: !input sensors
   light_list: !input lights
+  manual_override: !input manual_override
 
 # Re-evaluate whenever any selected sensor changes state
 trigger:
@@ -126,9 +141,34 @@ action:
             value_template: >
               {{ sensor_list | select('is_state', 'on') | list | count == 0 }}
 
-          - alias: Turn off all lights/switches
+          # Context tells us who changed a light:
+          #   automation/script  -> parent_id set
+          #   UI / app / voice   -> user_id set
+          #   physical switch    -> neither set (the device reported it)
+          # Only lights whose current state came from a physical switch are
+          # treated as manually overridden.
+          - alias: Work out which lights to turn off (respecting manual override)
+            variables:
+              lights_to_turn_off: >
+                {% set ns = namespace(out=[]) %}
+                {% for e in light_list %}
+                  {% set s = expand(e) | first | default(none) %}
+                  {% set manual = s is not none and s.state == 'on'
+                                  and s.context.parent_id is none
+                                  and s.context.user_id is none %}
+                  {% if not (manual_override and manual) %}
+                    {% set ns.out = ns.out + [e] %}
+                  {% endif %}
+                {% endfor %}
+                {{ ns.out }}
+
+          - alias: Stop if every light is manually overridden
+            condition: template
+            value_template: "{{ lights_to_turn_off | count > 0 }}"
+
+          - alias: Turn off lights/switches not under manual override
             repeat:
-              for_each: "{{ light_list }}"
+              for_each: "{{ lights_to_turn_off }}"
               sequence:
                 - choose:
                     - conditions:
