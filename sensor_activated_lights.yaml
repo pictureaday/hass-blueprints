@@ -42,10 +42,12 @@ blueprint:
     manual_override:
       name: Manual Override
       description: >
-        When enabled, any light/switch that was last turned on at its physical
+        When enabled, any light/switch that was turned on at its physical
         switch is left on instead of being turned off after the timeout.
-        Changes made from the dashboard, app, voice assistant, scripts or
-        other automations do not trigger the override. Lights turned on by this
+        Only on/off toggles count: dimming or changing color does not trigger
+        the override, and doing so after a toggle cancels it. Changes made
+        from the dashboard, app, voice assistant, scripts or other automations
+        do not trigger the override. Lights turned on by this
         automation still turn off as normal. The override clears on its own
         once the light is switched off, so the next sensor trigger goes back
         to automatic control.
@@ -145,7 +147,13 @@ action:
           #   automation/script  -> parent_id set
           #   UI / app / voice   -> user_id set
           #   physical switch    -> neither set (the device reported it)
-          # Only lights whose current state came from a physical switch are
+          # Context only describes the light's most recent update, so we also
+          # require that update to be the on/off change itself
+          # (last_updated ~= last_changed). A later brightness/color change
+          # moves last_updated but not last_changed, which clears the override.
+          # The 2 s window lets dimmers that report brightness a moment after
+          # the on event still count as a toggle.
+          # Only lights whose current on-state came from a physical toggle are
           # treated as manually overridden.
           - alias: Work out which lights to turn off (respecting manual override)
             variables:
@@ -155,7 +163,8 @@ action:
                   {% set s = expand(e) | first | default(none) %}
                   {% set manual = s is not none and s.state == 'on'
                                   and s.context.parent_id is none
-                                  and s.context.user_id is none %}
+                                  and s.context.user_id is none
+                                  and (s.last_updated - s.last_changed).total_seconds() <= 2 %}
                   {% if not (manual_override and manual) %}
                     {% set ns.out = ns.out + [e] %}
                   {% endif %}
