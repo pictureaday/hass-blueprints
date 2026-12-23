@@ -50,10 +50,26 @@ blueprint:
         do not trigger the override. Lights turned on by this
         automation still turn off as normal. The override clears on its own
         once the light is switched off, so the next sensor trigger goes back
-        to automatic control.
+        to automatic control. A light switched off at its physical switch is
+        not turned back on by this automation until the off delay has passed.
       default: true
       selector:
         boolean: {}
+
+    manual_events:
+      name: Manual Override Buttons (optional)
+      description: >
+        Event entities from the physical switches/dimmers (for example a
+        Z-Wave dimmer's "Upper Paddle" scene event). A press within a few
+        seconds before a light turns on, or any press while it is on, keeps
+        the light on until it is switched off. A press just before it turns
+        off counts as switching it off by hand. More reliable than detecting
+        the toggle from the light's state alone. Needs Manual Override enabled.
+      default: []
+      selector:
+        entity:
+          domain: event
+          multiple: true
 
     turn_on_action:
       name: Extra Actions on Turn On (optional)
@@ -76,6 +92,17 @@ variables:
   sensor_list: !input sensors
   light_list: !input lights
   manual_override: !input manual_override
+  manual_event_list: !input manual_events
+  timeout_input: !input timeout
+  # Off delay in seconds (the duration selector gives a dict; accept a string too)
+  timeout_s: >
+    {% set t = timeout_input %}
+    {% if t is mapping %}
+      {{ (t.get('days', 0) | float(0)) * 86400 + (t.get('hours', 0) | float(0)) * 3600
+         + (t.get('minutes', 0) | float(0)) * 60 + (t.get('seconds', 0) | float(0)) }}
+    {% else %}
+      {{ as_timedelta(t | string).total_seconds() if as_timedelta(t | string) else 300 }}
+    {% endif %}
 
 # Re-evaluate whenever any selected sensor changes state
 trigger:
@@ -101,17 +128,48 @@ action:
               - delay:
                   seconds: 0   # no-op; the choose branch already breaks the wait
 
-          - alias: Turn on all lights/switches
+          # Only lights that are off get a turn_on call. Calling turn_on on a
+          # light that is already on stamps this automation's context on it
+          # for the next few seconds, so a physical toggle made in that window
+          # would be recorded as coming from this automation.
+          # A light switched off by hand (physical context, or a manual button
+          # press just before it went off) is left off until the off delay has
+          # passed, so walking past the sensor doesn't undo the switch.
+          - alias: Work out which lights to turn on (respecting manual off)
+            variables:
+              lights_to_turn_on: >
+                {% set evs = manual_event_list | map('states')
+                             | map('as_datetime', none) | reject('none') | list %}
+                {% set ns = namespace(out=[]) %}
+                {% for e in light_list if states(e) != 'on' %}
+                  {% set mo = namespace(v=false) %}
+                  {% for m in expand(e) if manual_override and m.state == 'off'
+                       and (now() - m.last_changed).total_seconds() < timeout_s | float %}
+                    {% set physical = m.context.parent_id is none
+                                      and m.context.user_id is none %}
+                    {% set pressed = evs
+                         | select('ge', m.last_changed - timedelta(seconds=5))
+                         | select('le', m.last_changed + timedelta(seconds=3))
+                         | list | count > 0 %}
+                    {% if physical or pressed %}{% set mo.v = true %}{% endif %}
+                  {% endfor %}
+                  {% if not mo.v %}{% set ns.out = ns.out + [e] %}{% endif %}
+                {% endfor %}
+                {{ ns.out }}
+
+          - alias: Stop if nothing needs turning on
+            condition: template
+            value_template: "{{ lights_to_turn_on | count > 0 }}"
+
+          - alias: Turn on lights/switches that are off
             repeat:
-              for_each: "{{ light_list }}"
+              for_each: "{{ lights_to_turn_on }}"
               sequence:
                 - choose:
                     - conditions:
                         - condition: template
                           value_template: >
-                            {{ device_attr(repeat.item, 'domain') == 'light'
-                               or state_attr(repeat.item, 'domain') == 'light'
-                               or repeat.item.startswith('light.') }}
+                            {{ repeat.item.startswith('light.') }}
                       sequence:
                         - service: light.turn_on
                           target:
@@ -155,19 +213,29 @@ action:
           # the on event still count as a toggle.
           # Only lights whose current on-state came from a physical toggle are
           # treated as manually overridden.
+          # A manual button press (manual_events) from up to 5 s before the
+          # light turned on, or any time since, also counts. Dimmers report the
+          # press about 2 s before the new state. It doesn't depend on context,
+          # so it still works when the light's context was overwritten.
+          # Groups are expanded: any member switched on by hand keeps the group on.
           - alias: Work out which lights to turn off (respecting manual override)
             variables:
               lights_to_turn_off: >
+                {% set evs = manual_event_list | map('states')
+                             | map('as_datetime', none) | reject('none') | list %}
                 {% set ns = namespace(out=[]) %}
                 {% for e in light_list %}
-                  {% set s = expand(e) | first | default(none) %}
-                  {% set manual = s is not none and s.state == 'on'
-                                  and s.context.parent_id is none
-                                  and s.context.user_id is none
-                                  and (s.last_updated - s.last_changed).total_seconds() <= 2 %}
-                  {% if not (manual_override and manual) %}
-                    {% set ns.out = ns.out + [e] %}
-                  {% endif %}
+                  {% set mo = namespace(v=false) %}
+                  {% for m in expand(e) if manual_override and m.state == 'on' %}
+                    {% set physical = m.context.parent_id is none
+                                      and m.context.user_id is none
+                                      and (m.last_updated - m.last_changed).total_seconds() <= 2 %}
+                    {% set pressed = evs
+                         | select('ge', m.last_changed - timedelta(seconds=5))
+                         | list | count > 0 %}
+                    {% if physical or pressed %}{% set mo.v = true %}{% endif %}
+                  {% endfor %}
+                  {% if not mo.v %}{% set ns.out = ns.out + [e] %}{% endif %}
                 {% endfor %}
                 {{ ns.out }}
 
